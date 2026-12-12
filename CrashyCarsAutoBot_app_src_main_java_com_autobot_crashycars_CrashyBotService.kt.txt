@@ -1,0 +1,490 @@
+package com.autobot.crashycars
+
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.os.Build
+import android.view.Display
+import android.view.Gravity
+import android.view.LayoutInflater
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.Button
+import android.widget.TextView
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.concurrent.Executors
+import kotlin.coroutines.resume
+import kotlin.math.abs
+
+class CrashyBotService : AccessibilityService() {
+
+    companion object {
+        var instance: CrashyBotService? = null
+    }
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val screenshotExecutor = Executors.newSingleThreadExecutor()
+    private val textRecognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+    private var windowManager: WindowManager? = null
+    private var overlayView: View? = null
+    private var btnToggleBot: Button? = null
+    private var tvOverlayStatus: TextView? = null
+
+    private var currentForegroundPkg: String = ""
+    private var lastRelaunchTime: Long = 0L
+    private var lastScreenshotTime: Long = 0L
+    private var cachedCarTargets: MutableList<Pair<Float, Float>> = mutableListOf()
+    private var carTapIndex: Int = 0
+    private var mainLoopJob: Job? = null
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        setupFloatingOverlay()
+        startAutomationLoop()
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        val pkg = event?.packageName?.toString() ?: return
+        if (pkg.isNotBlank()) {
+            currentForegroundPkg = pkg
+        }
+    }
+
+    override fun onInterrupt() {
+        BotPrefs.setBotRunning(this, false)
+        refreshOverlayState()
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        instance = null
+        mainLoopJob?.cancel()
+        serviceScope.cancel()
+        screenshotExecutor.shutdown()
+        overlayView?.let { windowManager?.removeView(it) }
+    }
+
+    private fun setupFloatingOverlay() {
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        val inflater = LayoutInflater.from(this)
+        val view = inflater.inflate(R.layout.overlay_panel, null)
+        overlayView = view
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = 36
+        }
+
+        val tvDragHandle = view.findViewById<TextView>(R.id.tvDragHandle)
+        btnToggleBot = view.findViewById(R.id.btnToggleBot)
+        tvOverlayStatus = view.findViewById(R.id.tvOverlayStatus)
+        val btnClosePanel = view.findViewById<TextView>(R.id.btnClosePanel)
+
+        var initialX = 0
+        var initialY = 0
+        var initialTouchX = 0f
+        var initialTouchY = 0f
+
+        val dragTouchListener = View.OnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    initialTouchX = event.rawX
+                    initialTouchY = event.rawY
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = initialX + (event.rawX - initialTouchX).toInt()
+                    params.y = initialY - (event.rawY - initialTouchY).toInt()
+                    windowManager?.updateViewLayout(view, params)
+                    true
+                }
+                else -> false
+            }
+        }
+
+        tvDragHandle.setOnTouchListener(dragTouchListener)
+        tvOverlayStatus?.setOnTouchListener(dragTouchListener)
+
+        btnToggleBot?.setOnClickListener {
+            val nextState = !BotPrefs.isBotRunning(this)
+            BotPrefs.setBotRunning(this, nextState)
+            refreshOverlayState()
+        }
+
+        btnClosePanel.setOnClickListener {
+            BotPrefs.setBotRunning(this, false)
+            refreshOverlayState()
+            view.visibility = View.GONE
+        }
+
+        windowManager?.addView(view, params)
+        refreshOverlayState()
+    }
+
+    fun refreshOverlayState() {
+        overlayView?.visibility = View.VISIBLE
+        val running = BotPrefs.isBotRunning(this)
+        if (running) {
+            btnToggleBot?.text = "STOP"
+            btnToggleBot?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#DC2626"))
+            setOverlayStatus("Aktif: Memantau Game")
+        } else {
+            btnToggleBot?.text = "MULAI"
+            btnToggleBot?.backgroundTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#16A34A"))
+            setOverlayStatus("Berhenti (Tap MULAI)")
+        }
+    }
+
+    private fun setOverlayStatus(msg: String) {
+        tvOverlayStatus?.post {
+            tvOverlayStatus?.text = msg
+        }
+    }
+
+    private fun startAutomationLoop() {
+        mainLoopJob?.cancel()
+        mainLoopJob = serviceScope.launch {
+            while (isActive) {
+                if (!BotPrefs.isBotRunning(this@CrashyBotService)) {
+                    delay(400L)
+                    continue
+                }
+
+                val targetPkg = BotPrefs.getTargetPackage(this@CrashyBotService)
+                if (targetPkg.isEmpty()) {
+                    setOverlayStatus("Target game belum dipilih")
+                    delay(800L)
+                    continue
+                }
+
+                // 1. Watchdog: Auto-return if user/ad left the target game
+                if (currentForegroundPkg.isNotEmpty() &&
+                    currentForegroundPkg != targetPkg &&
+                    currentForegroundPkg != packageName &&
+                    currentForegroundPkg != "com.android.systemui"
+                ) {
+                    if (BotPrefs.isAutoReturn(this@CrashyBotService)) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastRelaunchTime > 2200L) {
+                            lastRelaunchTime = now
+                            setOverlayStatus("Keluar game -> Balik lagi...")
+                            relaunchTargetGame(targetPkg)
+                        }
+                    } else {
+                        setOverlayStatus("Standby (Di luar game)")
+                    }
+                    delay(700L)
+                    continue
+                }
+
+                // Only operate inside the target game ("only di apk itu aja")
+                if (currentForegroundPkg != targetPkg) {
+                    setOverlayStatus("Menunggu Crashy Cars...")
+                    delay(500L)
+                    continue
+                }
+
+                // 2. Priority #1: Check Accessibility UI tree for "Klaim"
+                if (BotPrefs.isFocusClaim(this@CrashyBotService)) {
+                    val nodeClaimPoint = findClaimInUiTree(rootInActiveWindow)
+                    if (nodeClaimPoint != null) {
+                        setOverlayStatus("Klik KLAIM (UI)!")
+                        performTap(nodeClaimPoint.first, nodeClaimPoint.second)
+                        cachedCarTargets.clear()
+                        delay(1500L)
+                        continue
+                    }
+                }
+
+                // 3. Take screenshot every ~1.1s for Green "Klaim" OCR + Car Puzzle detection
+                val now = System.currentTimeMillis()
+                if (now - lastScreenshotTime >= 1100L || cachedCarTargets.isEmpty()) {
+                    lastScreenshotTime = now
+                    val bitmap = captureScreenBitmap()
+                    if (bitmap != null) {
+                        // Priority #1 (Visual OCR + Green Color): Check Green "Klaim" button first!
+                        if (BotPrefs.isFocusClaim(this@CrashyBotService)) {
+                            val greenClaimPoint = detectGreenClaimButton(bitmap)
+                            if (greenClaimPoint != null) {
+                                bitmap.recycle()
+                                setOverlayStatus("Klik KLAIM Hijau!")
+                                performTap(greenClaimPoint.first, greenClaimPoint.second)
+                                cachedCarTargets.clear()
+                                delay(1600L)
+                                continue
+                            }
+                        }
+
+                        // Detect distinct colored cars on the puzzle grid
+                        val detectedCars = detectPuzzleCarPositions(bitmap)
+                        bitmap.recycle()
+                        if (detectedCars.isNotEmpty()) {
+                            cachedCarTargets = detectedCars.toMutableList()
+                        }
+                    }
+                }
+
+                // 4. Tap puzzle cars one by one in turns ("satu satu gantian")
+                if (cachedCarTargets.isNotEmpty()) {
+                    if (carTapIndex >= cachedCarTargets.size) {
+                        carTapIndex = 0
+                    }
+                    val (tapX, tapY) = cachedCarTargets[carTapIndex]
+                    carTapIndex++
+                    setOverlayStatus("Tap Mobil #${carTapIndex}/${cachedCarTargets.size}")
+                    performTap(tapX, tapY)
+                } else {
+                    setOverlayStatus("Memindai puzzle / klaim...")
+                }
+
+                delay(BotPrefs.getTapDelay(this@CrashyBotService))
+            }
+        }
+    }
+
+    private fun relaunchTargetGame(targetPkg: String) {
+        try {
+            val intent = packageManager.getLaunchIntentForPackage(targetPkg)
+            if (intent != null) {
+                intent.addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                startActivity(intent)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun findClaimInUiTree(root: AccessibilityNodeInfo?): Pair<Float, Float>? {
+        if (root == null) return null
+        val text = root.text?.toString()?.lowercase() ?: ""
+        val desc = root.contentDescription?.toString()?.lowercase() ?: ""
+        if (text.contains("klaim") || text.contains("claim") ||
+            desc.contains("klaim") || desc.contains("claim")
+        ) {
+            val rect = Rect()
+            root.getBoundsInScreen(rect)
+            if (rect.width() > 20 && rect.height() > 20) {
+                return Pair(rect.exactCenterX(), rect.exactCenterY())
+            }
+        }
+        for (i in 0 until root.childCount) {
+            val found = findClaimInUiTree(root.getChild(i))
+            if (found != null) return found
+        }
+        return null
+    }
+
+    private suspend fun captureScreenBitmap(): Bitmap? = suspendCancellableCoroutine { cont ->
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            cont.resume(null)
+            return@suspendCancellableCoroutine
+        }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                screenshotExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val hwBuffer = screenshot.hardwareBuffer
+                        val colorSpace = screenshot.colorSpace
+                        val hwBitmap = Bitmap.wrapHardwareBuffer(hwBuffer, colorSpace)
+                        val softBitmap = hwBitmap?.copy(Bitmap.Config.ARGB_8888, false)
+                        hwBitmap?.recycle()
+                        hwBuffer.close()
+                        if (cont.isActive) cont.resume(softBitmap)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (cont.isActive) cont.resume(null)
+                    }
+                }
+            )
+        } catch (_: Exception) {
+            if (cont.isActive) cont.resume(null)
+        }
+    }
+
+    private suspend fun detectGreenClaimButton(bitmap: Bitmap): Pair<Float, Float>? =
+        suspendCancellableCoroutine { cont ->
+            try {
+                val image = InputImage.fromBitmap(bitmap, 0)
+                textRecognizer.process(image)
+                    .addOnSuccessListener { visionText ->
+                        var matchedPoint: Pair<Float, Float>? = null
+                        for (block in visionText.textBlocks) {
+                            for (line in block.lines) {
+                                val normalized = line.text.lowercase().replace(" ", "")
+                                if (normalized.contains("klaim") ||
+                                    normalized.contains("claim") ||
+                                    normalized.contains("klalm") ||
+                                    normalized.contains("k1aim")
+                                ) {
+                                    val box = line.boundingBox ?: continue
+                                    if (isSurroundedByGreenButton(bitmap, box)) {
+                                        matchedPoint = Pair(box.exactCenterX(), box.exactCenterY())
+                                        break
+                                    }
+                                }
+                            }
+                            if (matchedPoint != null) break
+                        }
+                        if (cont.isActive) cont.resume(matchedPoint)
+                    }
+                    .addOnFailureListener {
+                        if (cont.isActive) cont.resume(null)
+                    }
+            } catch (_: Exception) {
+                if (cont.isActive) cont.resume(null)
+            }
+        }
+
+    private fun isSurroundedByGreenButton(bitmap: Bitmap, box: Rect): Boolean {
+        val padX = (box.width() * 0.35f).toInt().coerceAtLeast(18)
+        val padY = (box.height() * 0.6f).toInt().coerceAtLeast(16)
+
+        val left = (box.left - padX).coerceIn(0, bitmap.width - 1)
+        val right = (box.right + padX).coerceIn(0, bitmap.width - 1)
+        val top = (box.top - padY).coerceIn(0, bitmap.height - 1)
+        val bottom = (box.bottom + padY).coerceIn(0, bitmap.height - 1)
+
+        var greenCount = 0
+        var totalSamples = 0
+        val stepX = ((right - left) / 10).coerceAtLeast(3)
+        val stepY = ((bottom - top) / 8).coerceAtLeast(3)
+
+        var y = top
+        while (y <= bottom) {
+            var x = left
+            while (x <= right) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = Color.red(pixel)
+                val g = Color.green(pixel)
+                val b = Color.blue(pixel)
+                if (g > 85 && g > r + 22 && g > b + 18) {
+                    greenCount++
+                }
+                totalSamples++
+                x += stepX
+            }
+            y += stepY
+        }
+
+        if (totalSamples == 0) return false
+        return (greenCount.toFloat() / totalSamples.toFloat()) >= 0.14f
+    }
+
+    private fun detectPuzzleCarPositions(bitmap: Bitmap): List<Pair<Float, Float>> {
+        val w = bitmap.width
+        val h = bitmap.height
+
+        val bgSamples = listOf(
+            bitmap.getPixel((w * 0.10f).toInt(), (h * 0.23f).toInt()),
+            bitmap.getPixel((w * 0.90f).toInt(), (h * 0.23f).toInt()),
+            bitmap.getPixel((w * 0.10f).toInt(), (h * 0.77f).toInt()),
+            bitmap.getPixel((w * 0.90f).toInt(), (h * 0.77f).toInt())
+        )
+        val bgR = bgSamples.map { Color.red(it) }.average()
+        val bgG = bgSamples.map { Color.green(it) }.average()
+        val bgB = bgSamples.map { Color.blue(it) }.average()
+
+        val cols = 6
+        val rows = 8
+        val startX = w * 0.14f
+        val endX = w * 0.86f
+        val startY = h * 0.25f
+        val endY = h * 0.75f
+        val cellW = (endX - startX) / cols
+        val cellH = (endY - startY) / rows
+
+        val colorBuckets = LinkedHashMap<Int, MutableList<Pair<Float, Float>>>()
+
+        for (r in 0 until rows) {
+            for (c in 0 until cols) {
+                val cx = startX + (c + 0.5f) * cellW
+                val cy = startY + (r + 0.5f) * cellH
+                val px = cx.toInt().coerceIn(0, w - 1)
+                val py = cy.toInt().coerceIn(0, h - 1)
+
+                val pixel = bitmap.getPixel(px, py)
+                val red = Color.red(pixel)
+                val green = Color.green(pixel)
+                val blue = Color.blue(pixel)
+
+                val colorDiff = abs(red - bgR) + abs(green - bgG) + abs(blue - bgB)
+                if (colorDiff > 55.0) {
+                    val colorKey = ((red / 64) shl 4) or ((green / 64) shl 2) or (blue / 64)
+                    colorBuckets.getOrPut(colorKey) { mutableListOf() }.add(Pair(cx, cy))
+                }
+            }
+        }
+
+        val interleaved = mutableListOf<Pair<Float, Float>>()
+        var added = true
+        var round = 0
+        while (added) {
+            added = false
+            for (bucket in colorBuckets.values) {
+                if (round < bucket.size) {
+                    interleaved.add(bucket[round])
+                    added = true
+                }
+            }
+            round++
+        }
+
+        if (interleaved.isEmpty()) {
+            for (r in 0 until rows) {
+                for (c in 0 until cols) {
+                    val cx = startX + (c + 0.5f) * cellW
+                    val cy = startY + (r + 0.5f) * cellH
+                    interleaved.add(Pair(cx, cy))
+                }
+            }
+        }
+
+        return interleaved
+    }
+
+    private fun performTap(x: Float, y: Float) {
+        val path = Path().apply {
+            moveTo(x, y)
+        }
+        val gesture = GestureDescription.Builder()
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 65L))
+            .build()
+        dispatchGesture(gesture, null, null)
+    }
+}
